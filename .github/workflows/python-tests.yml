@@ -5,13 +5,18 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # release.yml runs these tests before publishing
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
     - uses: actions/checkout@v4
@@ -21,12 +26,26 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install dependencies
-      run: |
-        pip install --upgrade pip
-        pip install -e .
-        pip install pytest
+    - name: Install
+      run: pip install ".[dev,mcp]"
 
     - name: Run tests
+      run: pytest -v
+
+  plain-install:
+    # What a user gets from `pip install turboquant-tools`, with the oldest
+    # supported dependencies and nothing else.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.10"
+    - run: pip install . "numpy==1.24.*" "click==8.0.*"
+    - name: Run the README commands
+      working-directory: ${{ runner.temp }}
       run: |
-        pytest tests/ -v
+        python -c "import numpy as np; np.save('embeddings.npy', np.random.randn(1000, 384))"
+        turboquant estimate embeddings.npy
+        turboquant compress embeddings.npy --bits 3 --output compressed.tq
+        turboquant decompress compressed.tq --output restored.npy

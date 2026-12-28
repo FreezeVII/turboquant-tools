@@ -1,21 +1,53 @@
 """
-Core compression engine for TurboQuant tools.
+Compression engine: seeded orthogonal rotation + packed scalar quantization.
 
-Wraps torch + turboquant into a simple compress/decompress API
-for numpy embedding vectors. Imports are lazy so `pip install turboquant-tools`
-doesn't require torch.
+This is the first (MSE) stage of TurboQuant, in plain numpy:
+
+1. Store each vector's length (norm) as a float32.
+2. Rotate the vector with a fixed, seeded orthogonal transform, so that its
+   coordinates look normally distributed whatever the embedding model was.
+3. Round every coordinate to one of 2**bits levels (the Lloyd-Max levels for a
+   normal distribution) and pack the level numbers with no wasted bits.
+
+Nothing is learned from the data, so vectors can be compressed independently.
+The byte layout and the exact transform are specified in SPEC.md.
 """
 
 from __future__ import annotations
 
+import math
+import struct
+import warnings
+import zlib
 from dataclasses import dataclass
 
 import numpy as np
 
+SUPPORTED_BITS = (2, 3, 4)
+
+MAGIC = b"TQT3"
+_LEGACY_MAGIC = b"TQT2"
+# magic, bits, flags, reserved, seed, dim, n_vectors, crc32 of payload, reserved
+_HEADER = struct.Struct("<4sBBHIIQI4x")
+HEADER_SIZE = _HEADER.size
+
+_ROTATION_ROUNDS = 4
+_CHUNK_VALUES = 1 << 22  # values processed at once; bounds working memory
+
+# Positive half of the Lloyd-Max levels for N(0, 1); the other half mirrors it.
+_HALF_LEVELS = {
+    2: (0.45278003, 1.51041761),
+    3: (0.24509418, 0.75600528, 1.34390928, 2.15194570),
+    4: (
+        0.12839503, 0.38804830, 0.65675912, 0.94234046,
+        1.25623120, 1.61804639, 2.06901723, 2.73258957,
+    ),
+}
+
 
 @dataclass
 class MemoryBytes:
-    """Tracks memory footprint of compressed vs original data."""
+    """Size of the compressed data next to the same vectors as float32."""
 
     original: int
     compressed: int
@@ -41,12 +73,17 @@ class MemoryBytes:
 
 @dataclass
 class CompressedVectors:
-    """Container for compressed vector data."""
+    """Compressed vectors. `data` is exactly the content of a .tq file."""
 
     data: bytes
     shape: tuple[int, int]
     bits: int
-    _original_bytes: int = 0
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> CompressedVectors:
+        """Check .tq content and wrap it. Raises ValueError if it is not valid."""
+        bits, _, dim, n = _parse_header(data)
+        return cls(data=data, shape=(n, dim), bits=bits)
 
     @property
     def nbytes(self) -> int:
@@ -62,256 +99,207 @@ class CompressedVectors:
 
     @property
     def memory(self) -> MemoryBytes:
-        return MemoryBytes(
-            original=self._original_bytes or self.n_vectors * self.dim * 4,
-            compressed=self.nbytes,
-            ratio=self._original_bytes / self.nbytes if self.nbytes > 0 else 0.0,
-        )
+        return _memory(self.n_vectors, self.dim, self.nbytes)
 
 
-def _require_torch():
-    """Lazy-import torch; raises ImportError with clear message."""
-    try:
-        import torch
-        return torch
-    except ImportError:
-        raise ImportError(
-            "torch is required for compression. "
-            "Install: pip install turboquant-tools[torch] or pip install torch"
-        )
+def _memory(n: int, dim: int, compressed: int) -> MemoryBytes:
+    original = n * dim * 4
+    return MemoryBytes(original, compressed, original / compressed)
 
 
-def _require_turboquant():
-    """Lazy-import turboquant; raises ImportError with clear message."""
-    try:
-        import turboquant as tq
-        return tq
-    except ImportError:
-        raise ImportError(
-            "TurboQuant engine is not installed. "
-            "Install: pip install turboquant-quantized"
-        )
+def _check_bits(bits: int) -> None:
+    if bits not in SUPPORTED_BITS:
+        raise ValueError(f"bits must be one of {SUPPORTED_BITS}, got {bits!r}")
 
 
-def _make_codebook(
-    d: int,
-    b: int,
-    seed: int = 0,
-):
-    """Create a Lloyd-Max codebook for standard normal distribution."""
-    torch = _require_torch()
-    tq = _require_turboquant()
-
-    K = 2**b
-    n_bins = max(100000, K * 100)
-    g = torch.Generator(device="cpu")
-    g.manual_seed(seed)
-    samples = torch.randn(n_bins, generator=g)
-    sorted_v = samples.sort().values
-
-    boundaries = torch.tensor(
-        [sorted_v[(k + 1) * n_bins // K].item() for k in range(K - 1)]
-    )
-
-    centroids = []
-    prev = -float("inf")
-    for k in range(K):
-        nxt = boundaries[k].item() if k < K - 1 else float("inf")
-        mask = (samples >= prev) & (samples < nxt)
-        centroids.append(samples[mask].mean().item() if mask.sum() > 0 else 0.0)
-        prev = nxt
-
-    return tq.cache.Codebook(
-        centroids=torch.tensor(centroids, device="cpu"),
-        boundaries=boundaries.to("cpu"),
-        d=d,
-        b=b,
-        K=K,
-    )
+def _row_bytes(dim: int, bits: int) -> int:
+    return (dim * bits + 7) // 8
 
 
-def _get_rotation(
-    d: int,
-    seed: int = 42,
-):
-    """Create a random Hadamard rotation."""
-    tq = _require_turboquant()
-    return tq.cache.RandomHadamardRotation(d=d, seed=seed, device="cpu")
+def _file_size(n: int, dim: int, bits: int) -> int:
+    return HEADER_SIZE + n * (4 + _row_bytes(dim, bits))
+
+
+def _levels(bits: int) -> np.ndarray:
+    half = np.array(_HALF_LEVELS[bits], dtype=np.float32)
+    return np.concatenate([-half[::-1], half])
+
+
+# ── Rotation ───────────────────────────────────────────────────────────────
+
+
+def _hadamard(x: np.ndarray) -> None:
+    """Orthonormal Walsh-Hadamard transform of each row, in place."""
+    n, size = x.shape
+    h = 1
+    while h < size:
+        blocks = x.reshape(n, -1, 2, h)
+        upper = blocks[:, :, 0].copy()
+        blocks[:, :, 0] += blocks[:, :, 1]
+        np.subtract(upper, blocks[:, :, 1], out=blocks[:, :, 1])
+        h *= 2
+    x *= 1 / math.sqrt(size)
+
+
+def _signs(dim: int, seed: int) -> np.ndarray:
+    # RandomState's stream is frozen by numpy, so files stay readable.
+    bits = np.random.RandomState(seed).randint(0, 2, (_ROTATION_ROUNDS, dim), dtype=np.int64)
+    return (1 - 2 * bits).astype(np.float32)
+
+
+def _windows(dim: int) -> list[slice]:
+    """Power-of-two window of each round: first the head, then the tail, ..."""
+    size = 1 << (dim.bit_length() - 1)
+    return [slice(0, size) if r % 2 == 0 else slice(dim - size, dim) for r in range(_ROTATION_ROUNDS)]
+
+
+def _rotate(x: np.ndarray, signs: np.ndarray) -> None:
+    for sign, window in zip(signs, _windows(x.shape[1])):
+        x *= sign
+        part = x[:, window].copy()
+        _hadamard(part)
+        x[:, window] = part
+
+
+def _unrotate(x: np.ndarray, signs: np.ndarray) -> None:
+    for sign, window in reversed(list(zip(signs, _windows(x.shape[1])))):
+        part = x[:, window].copy()
+        _hadamard(part)
+        x[:, window] = part
+        x *= sign
+
+
+# ── Bit packing ────────────────────────────────────────────────────────────
+
+
+def _pack(codes: np.ndarray, bits: int) -> np.ndarray:
+    """Pack (n, dim) codes, most significant bit first, each row byte-aligned."""
+    shifts = np.arange(bits - 1, -1, -1, dtype=np.uint8)
+    planes = (codes[:, :, None] >> shifts) & 1
+    return np.packbits(planes.reshape(len(codes), -1), axis=1)
+
+
+def _unpack(packed: np.ndarray, dim: int, bits: int) -> np.ndarray:
+    planes = np.unpackbits(packed, axis=1, count=dim * bits).reshape(len(packed), dim, bits)
+    codes = np.zeros((len(packed), dim), dtype=np.uint8)
+    for b in range(bits):
+        codes = (codes << 1) | planes[:, :, b]
+    return codes
+
+
+# ── Public API ─────────────────────────────────────────────────────────────
 
 
 def compress(
     vectors: np.ndarray,
     bits: int = 3,
-    use_qjl: bool = True,
+    use_qjl: bool | None = None,
     seed: int = 42,
 ) -> CompressedVectors:
     """
-    Compress embedding vectors using TurboQuant (PolarQuant + QJL).
+    Compress embedding vectors.
 
     Args:
-        vectors: Float32 numpy array of shape (n_vectors, dim).
-        bits: Target bit width (default: 3 → ~5x compression from float32).
-        use_qjl: Apply QJL residual correction (reduces error at cost of a few bits).
-        seed: Random seed for reproducible rotation.
+        vectors: Real numbers, shape (n_vectors, dim). Treated as float32.
+        bits: Bits per dimension: 2, 3 or 4.
+        use_qjl: Deprecated and ignored. There is no QJL stage.
+        seed: Seed of the rotation (0 to 2**32 - 1). Stored in the output.
 
-    Returns:
-        CompressedVectors container.
+    Raises:
+        ValueError: for a wrong shape, no vectors, NaN or infinite values, or
+            an unsupported `bits` or `seed`.
     """
-    torch = _require_torch()
-    tq = _require_turboquant()
+    _check_bits(bits)
+    if not 0 <= seed < 2**32:
+        raise ValueError(f"seed must be between 0 and 2**32 - 1, got {seed}")
+    if use_qjl is not None:
+        warnings.warn("use_qjl is ignored and will be removed", DeprecationWarning, stacklevel=2)
 
-    n, d = vectors.shape
+    vectors = np.asarray(vectors)
+    if vectors.ndim != 2:
+        raise ValueError(f"expected a 2D array, got {vectors.ndim}D")
+    if vectors.dtype.kind not in "fiu":
+        raise ValueError(f"expected real numbers, got dtype {vectors.dtype}")
+    n, dim = vectors.shape
+    if n == 0 or dim == 0:
+        raise ValueError(f"nothing to compress: shape is {vectors.shape}")
 
-    # Hadamard rotation requires power-of-2 dimension
-    # Pad to next power-of-2 if needed
-    d_padded = 1 << (d - 1).bit_length()
-    if d_padded != d:
-        vec_t = torch.zeros(n, d_padded, dtype=torch.float32)
-        vec_t[:, :d] = torch.from_numpy(vectors.astype(np.float32).copy())
-    else:
-        vec_t = torch.from_numpy(vectors.astype(np.float32).copy())
+    signs = _signs(dim, seed)
+    levels = _levels(bits)
+    boundaries = (levels[1:] + levels[:-1]) / 2
+    norms = np.empty(n, dtype="<f4")
+    packed = np.empty((n, _row_bytes(dim, bits)), dtype=np.uint8)
 
-    codebook = _make_codebook(d_padded, bits, seed=0)
-    rotation = _get_rotation(d_padded, seed)
+    step = max(1, _CHUNK_VALUES // dim)
+    for start in range(0, n, step):
+        rows = slice(start, start + step)
+        with np.errstate(over="ignore"):
+            x = np.array(vectors[rows], dtype=np.float32, order="C")
+            # float64, so that squaring cannot overflow
+            length = np.sqrt(np.einsum("ij,ij->i", x, x, dtype=np.float64))
+            norms[rows] = length
+        if not np.isfinite(norms[rows]).all():
+            raise ValueError("vectors contain NaN, infinite or too large values")
+        length[length == 0] = 1
+        x = (x / length[:, None]).astype(np.float32)
+        _rotate(x, signs)
+        x *= math.sqrt(dim)
+        packed[rows] = _pack(np.searchsorted(boundaries, x).astype(np.uint8), bits)
 
-    if use_qjl:
-        S = tq.generate_qjl_matrix(d_padded, seed=seed, device="cpu")
-        compressed = tq.turboquant_encode_internal(vec_t, codebook, rotation, S)
-    else:
-        compressed = tq.polarquant_encode(vec_t, codebook, rotation)
+    payload = norms.tobytes() + packed.tobytes()
+    header = _HEADER.pack(MAGIC, bits, 0, 0, seed, dim, n, zlib.crc32(payload))
+    return CompressedVectors(data=header + payload, shape=(n, dim), bits=bits)
 
-    import struct
 
-    pq = compressed.pq if isinstance(compressed, tq.cache.TurboQuantCompressed) else compressed
-
-    pq_indices_np = pq.indices.cpu().numpy().astype(np.uint8)
-    pq_norm_np = pq.norm.cpu().numpy().astype(np.float16)
-
-    if isinstance(compressed, tq.cache.TurboQuantCompressed):
-        qjl = compressed.qjl
-        qjl_signs_np = qjl.signs.cpu().numpy().astype(np.uint8)
-        qjl_norm_np = qjl.r_norm.cpu().numpy().astype(np.float32)
-
-        fmt_type = 2
-        pq_indices_bytes = pq_indices_np.tobytes()
-        pq_norm_bytes = pq_norm_np.tobytes()
-        qjl_norm_bytes = qjl_norm_np.tobytes()
-        qjl_signs_bytes = qjl_signs_np.tobytes()
-
-        header = struct.pack(
-            "<4s B B I I I I I I",
-            b"TQT2", fmt_type, bits, seed, n, d, d_padded,
-            len(pq_norm_bytes), len(qjl_norm_bytes),
+def _parse_header(data: bytes) -> tuple[int, int, int, int]:
+    """Validate .tq content; return (bits, seed, dim, n_vectors)."""
+    if data[:4] == _LEGACY_MAGIC:
+        raise ValueError(
+            "this .tq file was written by turboquant-tools 0.1.2 or older and can't be read; "
+            "compress the original vectors again"
         )
-        data = header + pq_norm_bytes + pq_indices_bytes + qjl_norm_bytes + qjl_signs_bytes
-    else:
-        fmt_type = 1
-
-        pq_indices_bytes = pq_indices_np.tobytes()
-        pq_norm_bytes = pq_norm_np.tobytes()
-
-        header = struct.pack(
-            "<4s B B I I I I I I",
-            b"TQT2", fmt_type, bits, seed, n, d, d_padded,
-            len(pq_norm_bytes), 0,
-        )
-        data = header + pq_norm_bytes + pq_indices_bytes
-
-    return CompressedVectors(
-        data=data,
-        shape=(n, d),
-        bits=bits,
-        _original_bytes=vectors.nbytes,
-    )
+    if data[:4] != MAGIC:
+        raise ValueError("not a .tq file")
+    if len(data) < HEADER_SIZE:
+        raise ValueError(".tq file is truncated")
+    _, bits, flags, reserved, seed, dim, n, crc = _HEADER.unpack_from(data)
+    if bits not in SUPPORTED_BITS or flags or reserved or dim == 0 or n == 0:
+        raise ValueError(".tq file has an unsupported header")
+    if len(data) != _file_size(n, dim, bits):
+        raise ValueError(".tq file is truncated or has extra data")
+    if zlib.crc32(memoryview(data)[HEADER_SIZE:]) != crc:
+        raise ValueError(".tq file is corrupted (checksum mismatch)")
+    return bits, seed, dim, n
 
 
 def decompress(compressed: CompressedVectors) -> np.ndarray:
     """
-    Restore original vectors from compressed form.
+    Restore approximate vectors as a float32 array of shape (n_vectors, dim).
 
-    Args:
-        compressed: CompressedVectors from compress().
-
-    Returns:
-        Float32 numpy array of shape (n_vectors, dim).
+    Each restored vector has the length of the original. Its direction is
+    approximate. Raises ValueError if the data is not valid.
     """
-    import struct
-    torch = _require_torch()
-    tq = _require_turboquant()
-
     data = compressed.data
+    bits, seed, dim, n = _parse_header(data)
+    norms = np.frombuffer(data, dtype="<f4", count=n, offset=HEADER_SIZE)
+    packed = np.frombuffer(data, dtype=np.uint8, offset=HEADER_SIZE + 4 * n).reshape(n, -1)
 
-    magic, fmt_type, bits, seed, n, d, d_padded, pq_norm_len, qjl_norm_len = struct.unpack_from(
-        "<4s B B I I I I I I", data, 0
-    )
-    assert magic == b"TQT2", f"Bad magic: {magic}"
-    assert fmt_type in (1, 2), f"Bad type: {fmt_type}"
-
-    offset = struct.calcsize("<4s B B I I I I I I")
-
-    pq_norm = np.frombuffer(data, dtype=np.float16, count=n, offset=offset).copy()
-    offset += pq_norm_len
-
-    pq_indices = np.frombuffer(data, dtype=np.uint8, count=n * d_padded, offset=offset).reshape(n, d_padded).copy()
-    offset += n * d_padded
-
-    pq_norm_t = torch.from_numpy(pq_norm)
-    pq_indices_t = torch.from_numpy(pq_indices)
-
-    codebook = _make_codebook(d_padded, bits, seed=0)
-    rotation = _get_rotation(d_padded, seed)
-
-    if fmt_type == 2:
-        qjl_norm = np.frombuffer(data, dtype=np.float32, count=n, offset=offset).copy()
-        offset += qjl_norm_len
-        qjl_signs = np.frombuffer(data, dtype=np.uint8, count=n * d_padded, offset=offset).reshape(n, d_padded).copy()
-
-        qjl_signs_t = torch.from_numpy(qjl_signs)
-        qjl_norm_t = torch.from_numpy(qjl_norm)
-        S = tq.generate_qjl_matrix(d_padded, seed=seed)
-
-        pq_comp = tq.cache.PolarQuantCompressed(
-            norm=pq_norm_t, indices=pq_indices_t,
-            codebook=codebook, rotation=rotation,
-        )
-        qjl_comp = tq.cache.QJLCompressed(signs=qjl_signs_t, r_norm=qjl_norm_t, S=S)
-        restored = tq.turboquant_decode_single(tq.cache.TurboQuantCompressed(pq=pq_comp, qjl=qjl_comp))
-    else:
-        pq_comp = tq.cache.PolarQuantCompressed(
-            norm=pq_norm_t, indices=pq_indices_t,
-            codebook=codebook, rotation=rotation,
-        )
-        restored = tq.polarquant_decode(pq_comp)
-
-    result = restored.cpu().numpy().astype(np.float32)
-    if d_padded != d:
-        result = result[:, :d]
-    return result
+    signs = _signs(dim, seed)
+    levels = _levels(bits)
+    out = np.empty((n, dim), dtype=np.float32)
+    step = max(1, _CHUNK_VALUES // dim)
+    for start in range(0, n, step):
+        rows = slice(start, start + step)
+        x = levels[_unpack(packed[rows], dim, bits)]
+        x /= np.linalg.norm(x, axis=1, keepdims=True)
+        _unrotate(x, signs)
+        out[rows] = x * norms[rows, None]
+    return out
 
 
-def estimate_savings(
-    n_vectors: int,
-    dim: int,
-    bits: int = 3,
-) -> MemoryBytes:
-    """
-    Estimate compression savings without running the algorithm.
-
-    Args:
-        n_vectors: Number of vectors.
-        dim: Vector dimension.
-        bits: Target bit width.
-
-    Returns:
-        MemoryBytes with estimated savings.
-    """
-    tq = _require_turboquant()
-
-    original = n_vectors * dim * 4
-    compressed = n_vectors * tq.memory_bytes_per_vector(dim, bits)[0]
-
-    return MemoryBytes(
-        original=original,
-        compressed=compressed,
-        ratio=original / compressed if compressed > 0 else 1.0,
-    )
+def estimate_savings(n_vectors: int, dim: int, bits: int = 3) -> MemoryBytes:
+    """Exact size `compress` would produce, without compressing anything."""
+    _check_bits(bits)
+    if n_vectors < 1 or dim < 1:
+        raise ValueError("n_vectors and dim must be at least 1")
+    return _memory(n_vectors, dim, _file_size(n_vectors, dim, bits))

@@ -2,5 +2,5 @@
 
 from turboquant_tools.core import compress, decompress, estimate_savings, CompressedVectors
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["compress", "decompress", "estimate_savings", "CompressedVectors"]
