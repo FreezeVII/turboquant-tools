@@ -131,7 +131,7 @@ def test_file_format_is_stable():
     assert data[:4] == b"TQT3"
     assert struct.unpack_from("<BBHIIQ", data, 4) == (3, 0, 0, 42, 12, 2)
     assert hashlib.sha256(data).hexdigest() == (
-        "cd60f50ab2535e18c9e9fb8fe6cdc018242510c44c748c4c64e05d5a9382511c"
+        "6c24a571716f1f6e3f50b662c138ac64479aaeecf42bce22816d760c62f5fcad"
     )
 
 
@@ -201,3 +201,12 @@ def test_version_matches_the_package():
     import turboquant_tools
 
     assert turboquant_tools.__version__ == version("turboquant-tools")
+
+
+def test_any_changed_byte_is_detected():
+    data = compress(gaussian(2, 63)).data
+    for i in range(len(data)):
+        for flip in (1, 128):
+            changed = data[:i] + bytes([data[i] ^ flip]) + data[i + 1 :]
+            with pytest.raises(ValueError):
+                CompressedVectors.from_bytes(changed)

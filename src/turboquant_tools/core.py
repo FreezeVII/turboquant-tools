@@ -27,8 +27,9 @@ SUPPORTED_BITS = (2, 3, 4)
 
 MAGIC = b"TQT3"
 _LEGACY_MAGIC = b"TQT2"
-# magic, bits, flags, reserved, seed, dim, n_vectors, crc32 of payload, reserved
-_HEADER = struct.Struct("<4sBBHIIQI4x")
+# magic, bits, flags, reserved, seed, dim, n_vectors, checksum, padding
+_HEADER = struct.Struct("<4sBBHIIQII")
+_CHECKSUM_OFFSET = 24
 HEADER_SIZE = _HEADER.size
 
 _ROTATION_ROUNDS = 4
@@ -118,6 +119,11 @@ def _row_bytes(dim: int, bits: int) -> int:
 
 def _file_size(n: int, dim: int, bits: int) -> int:
     return HEADER_SIZE + n * (4 + _row_bytes(dim, bits))
+
+
+def _checksum(header: bytes, payload) -> int:
+    """CRC-32 of the header fields before the checksum, then the payload."""
+    return zlib.crc32(payload, zlib.crc32(header[:_CHECKSUM_OFFSET]))
 
 
 def _levels(bits: int) -> np.ndarray:
@@ -247,7 +253,9 @@ def compress(
         packed[rows] = _pack(np.searchsorted(boundaries, x).astype(np.uint8), bits)
 
     payload = norms.tobytes() + packed.tobytes()
-    header = _HEADER.pack(MAGIC, bits, 0, 0, seed, dim, n, zlib.crc32(payload))
+    fields = (MAGIC, bits, 0, 0, seed, dim, n)
+    checksum = _checksum(_HEADER.pack(*fields, 0, 0), payload)
+    header = _HEADER.pack(*fields, checksum, 0)
     return CompressedVectors(data=header + payload, shape=(n, dim), bits=bits)
 
 
@@ -262,12 +270,12 @@ def _parse_header(data: bytes) -> tuple[int, int, int, int]:
         raise ValueError("not a .tq file")
     if len(data) < HEADER_SIZE:
         raise ValueError(".tq file is truncated")
-    _, bits, flags, reserved, seed, dim, n, crc = _HEADER.unpack_from(data)
-    if bits not in SUPPORTED_BITS or flags or reserved or dim == 0 or n == 0:
+    _, bits, flags, reserved, seed, dim, n, checksum, padding = _HEADER.unpack_from(data)
+    if bits not in SUPPORTED_BITS or flags or reserved or padding or dim == 0 or n == 0:
         raise ValueError(".tq file has an unsupported header")
     if len(data) != _file_size(n, dim, bits):
         raise ValueError(".tq file is truncated or has extra data")
-    if zlib.crc32(memoryview(data)[HEADER_SIZE:]) != crc:
+    if _checksum(data, memoryview(data)[HEADER_SIZE:]) != checksum:
         raise ValueError(".tq file is corrupted (checksum mismatch)")
     return bits, seed, dim, n
 

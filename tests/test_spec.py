@@ -40,7 +40,7 @@ def mt19937(seed):
 def spec_decode(data):
     magic, bits, flags, reserved, seed, d, n, crc, padding = struct.unpack("<4sBBHIIQII", data[:32])
     assert (magic, flags, reserved, padding) == (b"TQT3", 0, 0, 0)
-    assert zlib.crc32(data[32:]) == crc
+    assert zlib.crc32(data[:24] + data[32:]) == crc
     lengths = struct.unpack(f"<{n}f", data[32 : 32 + 4 * n])
     levels = spec_levels(bits)
     outputs = mt19937(seed)

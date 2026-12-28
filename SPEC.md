@@ -68,14 +68,13 @@ Input: a vector `v` of `d` float32 values, `bits` *b* in {2, 3, 4}, and a `seed`
 - **D1** `decompress` must return float32 with the original shape and row order.
 - **D2** Each restored vector must have the original length, within 0.001%.
 - **D3** All-zero vectors must be restored as all zeros.
-- **D4** Damaged, truncated, foreign and older `.tq` data must raise `ValueError` with a message saying which it is. It must never return wrong vectors silently.
+- **D4** Damaged, truncated, foreign and older `.tq` data must raise `ValueError` with a message saying which it is. Changing any single byte of a file must be detected.
 
 ### Quality
 
 - **Q1** For random vectors with at least 64 dimensions, the mean cosine similarity between original and restored vectors must be at least 0.93 at 2 bits, 0.98 at 3 bits and 0.994 at 4 bits.
 - **Q2** Q1 must hold at 3 bits for off-centre vectors with a few dominant dimensions.
 - **Q3** Published quality numbers must come from a script in `benchmarks/`.
-
 - **Q4** 3-bit compression must keep the true nearest neighbour first for each of 100 noisy queries against 2,000 random 384-dimension vectors.
 
 ### Resources and safety
@@ -102,14 +101,14 @@ A `.tq` file is a 32-byte header followed by the payload. All numbers are little
 | 8 | 4 | uint32 | seed |
 | 12 | 4 | uint32 | dimensions, `d` |
 | 16 | 8 | uint64 | vectors, `n` |
-| 24 | 4 | uint32 | CRC-32 of the payload |
+| 24 | 4 | uint32 | CRC-32 of bytes 0 to 23 followed by the payload |
 | 28 | 4 | | padding: 0 |
 | 32 | 4 × n | float32 | vector lengths |
 | 32 + 4n | n × ⌈d × bits / 8⌉ | bytes | packed level indices |
 
 **Packing.** Each vector starts on a new byte. Its indices follow each other in coordinate order, most significant bit first, and fill each byte from its most significant bit. Unused bits at the end of the last byte are 0. For example, the 3-bit indices 5, 1, 7 (`101 001 111`) become the bytes `10100111 10000000`.
 
-**Reading.** Check the magic bytes, then that bits, flags, reserved, `d` and `n` are valid, then that the file has exactly the expected size, then the checksum. Allocate memory only after the size check: restored vectors then take at most 16 times the file size.
+**Reading.** Check the magic bytes, then that bits, flags, reserved, padding, `d` and `n` are valid, then that the file has exactly the expected size, then the checksum. Allocate memory only after the size check: restored vectors then take at most 16 times the file size.
 
 **Compatibility.**
 
@@ -212,14 +211,24 @@ search(compressed, queries, k=10) -> (indices, scores)     # cosine similarity
 turboquant search INDEX.tq QUERIES.npy [--k 10] [--output RESULTS.npz]
 ```
 
-It restores and scores one block of vectors at a time, so that memory stays low. MCP gets two tools that take file paths: `evaluate_file` and `search_file`. They only read files inside a folder given when the server starts (`turboquant mcp-server --root FOLDER`), and are not offered without it. `compress_embeddings` and `decompress_embeddings` are removed, because vectors should not pass through a conversation.
+It restores and scores one block of vectors at a time, so that memory stays low. `RESULTS.npz` holds two arrays with one row per query, `indices` (int64) and `scores` (float32). Without `--output`, the command prints one line per result: query row, rank, index and score, separated by tabs.
+
+The MCP server gets file-based tools:
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `compress_file` | `path`, `output`, `bits=3` | sizes and ratio |
+| `evaluate_file` | `path`, `k=10`, `min_recall=0.9` | the same content as `evaluate --json` |
+| `search_file` | `index`, `queries`, `k=10` | `indices` and `scores` for each query |
+
+They only read and write inside a folder given when the server starts (`turboquant mcp-server --root FOLDER`), and are not offered without it. They refuse to replace an existing file. `compress_embeddings`, `decompress_embeddings` and `embed_and_compress` are removed, because vectors should not pass through a conversation.
 
 Accepted when:
 
 1. Indices equal those of a brute-force cosine search on the output of `decompress`, and scores agree within 0.00001. Equal scores are ordered by lower index, and an all-zero vector scores 0.
 2. Searching 1,000,000 × 768 vectors at 3 bits needs less than the file size plus 512 MB.
-3. `k` larger than `n` returns `n` results.
-4. MCP requests for a path outside the root folder are refused, including through `..` and symbolic links.
+3. `k` larger than `n` returns `n` results. `k` below 1, or queries with a different dimension, raise `ValueError`.
+4. MCP requests to read or write outside the root folder are refused, including through `..` and symbolic links.
 
 ### Not planned
 
@@ -252,7 +261,7 @@ A test checks that every requirement has a row here and that every name exists.
 | D1 | `test_roundtrip_quality`, `test_search_finds_the_same_neighbours` |
 | D2 | `test_keeps_vector_lengths` |
 | D3 | `test_zero_vectors_stay_zero` |
-| D4 | `test_rejects_damaged_files` |
+| D4 | `test_rejects_damaged_files`, `test_any_changed_byte_is_detected` |
 | Q1 | `test_roundtrip_quality` |
 | Q2 | `test_quality_does_not_depend_on_the_data_distribution` |
 | Q3 | `benchmarks/wordnet_minilm.py` |
