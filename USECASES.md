@@ -1,146 +1,130 @@
-# Use Cases — TurboQuant Tools
+# What, why, how and use cases
 
-> **Where and why you'd compress embeddings by 5–10×.**
+- [What it is](#what-it-is)
+- [Why use it](#why-use-it)
+- [How to use it](#how-to-use-it)
+- [Use cases that work today](#use-cases-that-work-today)
+- [Planned use cases](#planned-use-cases)
+- [When to use something else](#when-to-use-something-else)
 
----
+## What it is
 
-## 🧠 RAG Pipelines
+Search, recommendation and RAG systems turn each text or image into an *embedding*: a list of a few hundred to a few thousand numbers. Those numbers are normally stored as 32-bit floats, which is far more precision than similarity search needs.
 
-**Problem:** Every chunk of text = 1 embedding vector. 100K docs × 10 chunks × 384 dims × 4 bytes = **1.5 GB RAM** just for vectors. At 1M chunks it's 15 GB.
+TurboQuant Tools stores each number in 2, 3 or 4 bits instead. You get a `.tq` file that is 8 to 16 times smaller, and you can turn it back into ordinary, slightly less precise vectors whenever you need them.
 
-**Solution:** Compress vectors to 3-bit PolarQuant → **87% memory reduction**. 15 GB becomes 2 GB.
+## Why use it
 
-```python
-from turboquant_tools import compress
-
-# In your RAG pipeline: compress before storing
-compressed = compress(all_chunk_embeddings, bits=3)
-vector_db.store("my_collection", compressed.data)
-
-# Later: decompress on retrieval (or use compressed for approximate search)
-```
-
-**Real-world examples:**
-- [Cognee + Qdrant: 8× vector memory reduction](https://www.cognee.ai/blog/integrations/qdrant-turboquant-vector-memory)
-- [TurboVec: 10M vectors from 31 GB → 2 GB](https://explainx.ai/blog/google-turbovec-turboquant-vector-search-rust-2026)
-
----
-
-## 💾 Edge Devices & Mobile
-
-**Problem:** A Raspberry Pi, iPhone, or ESP32 has 512 MB–4 GB RAM. Storing 100K 768-dim embeddings = **307 MB** — that's half the device memory gone before inference starts.
-
-**Solution:** 3-bit compression → **39 MB**. Fits comfortably alongside the model.
-
-```bash
-# Compress on a server, deploy to edge
-turboquant compress edge_embeddings.npy edge.tq
-
-# Device needs only the lightweight decompressor
-```
-
-**Best for:**
-- On-device RAG (Apple Intelligence, Android ML Kit)
-- Offline recommendation engines
-- Smart home hubs with local AI
-
----
-
-## ☁️ Cloud Storage Costs
-
-**Problem:** Vector databases like Pinecone, Weaviate, Qdrant charge by **GB stored**. 10M vectors × 768 dims = 30 GB → at $0.10/GB/month that's **$3,600/year**.
-
-**Solution:** 3-bit compression → **4 GB** → **$480/year**. Save **87%**.
-
-| Scale | Dims | Float32 | TurboQuant 3-bit | Yearly Cost (float32) | Cost (compressed) |
+| Vectors | Dimensions | float32 | 4-bit | 3-bit | 2-bit |
 |---|---|---|---|---|---|
-| 100K | 384 | 153 MB | 20 MB | $184 | **$24** |
-| 1M | 768 | 3.1 GB | 0.4 GB | $3,720 | **$480** |
-| 10M | 1536 | 61 GB | 8 GB | $73,200 | **$9,600** |
+| 100,000 | 384 | 154 MB | 20 MB | 15 MB | 10 MB |
+| 1,000,000 | 768 | 3.1 GB | 388 MB | 292 MB | 196 MB |
+| 10,000,000 | 1536 | 61 GB | 7.7 GB | 5.8 GB | 3.9 GB |
 
----
+- **Smaller than the easy options.** Converting to float16 saves 2× and int8 saves 4×.
+- **No training.** Methods such as product quantization first learn from a sample of your data. Here every vector is compressed on its own.
+- **Few dependencies.** numpy and click are enough, so it runs wherever Python does.
+- **A documented file.** The [format](SPEC.md#4-file-format) is short enough to read from another language, and a checksum catches damaged files.
 
-## ⚡ Memory-Bound AI Agents
+**What it doesn't save today:** memory during search. `decompress` gives you full-size float32 vectors again, so the savings apply to files, downloads and backups. Searching the compressed form directly is [planned](#planned-use-cases).
 
-**Problem:** An AI agent processing 100 conversation turns might have 200+ embeddings in context. At float32 that's 200 × 384 × 4 = **307 KB** — not huge, but when you're an agent with 128K token context, every kilobyte counts.
+## How to use it
 
-**Solution:** Compress context vectors to **37 KB** — reclaim **88%** of that space for actual reasoning.
+### Choose the number of bits
 
-```python
-from turboquant_tools.mcp_server import run_server
-# Or use the MCP tool 'compress_embeddings' directly
-```
-
-This is why `turboquant-tools` ships as an **MCP server** — agents can compress their own embeddings on the fly without leaving the conversation loop.
-
----
-
-## 🎯 Semantic Search & Deduplication
-
-**Problem:** A startup with 500K product descriptions runs semantic search. Storing 500K vectors locally costs memory and latency. 
-
-**Solution:** Use PolarQuant 3-bit for **approximate search directly on compressed data**. The rank ordering degrades minimally — top-10 results stay the same in ~95% of queries.
-
-```bash
-turboquant compress product_vectors.npy products.tq
-# 500K × 384: 768 MB → 100 MB
-```
-
-**You can also:**
-- **Deduplicate** — compress first, then cluster on compressed vectors (faster, uses less RAM)
-- **Hybrid search** — store raw vectors for the top-100 candidates, compressed for the full index
-
----
-
-## 🚀 CI/CD & Testing
-
-**Problem:** Your test suite loads 10K embeddings into a vector index every run. That's slow and memory-heavy.
-
-**Solution:** Store compressed test fixtures — 87% smaller on disk, 87% faster to load.
-
-```bash
-turboquant compress test_fixtures.npy test_fixtures.tq
-# Commit the .tq file, decompress on test load
-```
-
----
-
-## 🔬 Research & Experimentation
-
-**Problem:** You're prototyping with multiple embedding models (OpenAI, Cohere, Nomic, sentence-transformers). Each produces different dims (1536, 1024, 768, 384). Storing all combinations explodes disk.
-
-**Solution:** One compression pipeline for all:
-
-```python
-dim = embeddings.shape[1]  # auto-detected
-compressed = compress(embeddings, bits=3)  # works for any dim
-```
-
----
-
-## 📊 By The Numbers
-
-| Dims | 3-bit PolarQuant | 4-bit PolarQuant | TurboQuant (QJL) |
-|---|---|---|---|
-| 384 | **7.6×** | 5.7× | 1.5× |
-| 768 | **8.0×** | 6.0× | 1.5× |
-| 1024 | **8.4×** | 6.3× | 1.6× |
-| 1536 | **8.8×** | 6.6× | 1.6× |
-
-*Ratio = original bytes / compressed bytes. Higher = better.*
-
----
-
-## 🧩 In a Nutshell
-
-| If you... | Then TurboQuant Tools... |
+| Choose | When |
 |---|---|
-| Run RAG on a budget | **87% less RAM** for the same vector count |
-| Ship AI to edge devices | From "impossible" to "fits in 39 MB" |
-| Pay cloud vector DB bills | **$ savings proportional to compression ratio** |
-| Build AI agents | **Compress on the fly** via MCP server |
-| Run experiment-heavy research | **10× more vectors in the same memory budget** |
+| **4 bits** | You search the restored vectors directly and quality matters most. |
+| **3 bits** | A good default. |
+| **2 bits** | Size matters most, or you re-rank the results with exact vectors. |
 
----
+### Check it on your own data
 
-<p align="center">🧊 <strong>Compress first. Ask questions later.</strong></p>
+Quality depends on your model and content. This measures how many of the true top 10 results survive, using some of your vectors as queries:
+
+```python
+import numpy as np
+from turboquant_tools import compress, decompress
+
+vectors = np.load("embeddings.npy").astype(np.float32)
+vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+vectors = np.random.default_rng(0).permutation(vectors)[:21_000]
+queries, corpus = vectors[:1_000], vectors[1_000:]
+
+def top10(data):
+    return np.argsort(-(queries @ data.T), axis=1)[:, :10]
+
+truth = top10(corpus)
+for bits in (2, 3, 4):
+    packed = compress(corpus, bits=bits)
+    found = top10(decompress(packed))
+    recall = np.mean([len(set(a) & set(b)) / 10 for a, b in zip(truth, found)])
+    print(f"{bits} bits: {packed.memory.ratio:.1f}x smaller, {recall:.1%} of the top 10 kept")
+```
+
+You need more than 1,000 vectors, and preferably 10,000 or more.
+
+## Use cases that work today
+
+### Keep embeddings instead of paying for them twice
+
+Embedding a large collection costs money and time, so it's worth keeping the result. At 3 bits, a million 768-dimension vectors take 292 MB instead of 3.1 GB.
+
+```bash
+turboquant compress articles.npy --bits 4 --output articles-2026-12.tq
+```
+
+Row order is preserved. Store your ids and texts in a separate file in the same order.
+
+### Ship a searchable collection with an app
+
+An offline help centre or a desktop app can include its embeddings in the download. 100,000 vectors with 384 dimensions take 15 MB instead of 154 MB. The app restores them at startup:
+
+```python
+from pathlib import Path
+import numpy as np
+from turboquant_tools import CompressedVectors, decompress
+
+corpus = decompress(CompressedVectors.from_bytes(Path("help.tq").read_bytes()))
+corpus /= np.linalg.norm(corpus, axis=1, keepdims=True)
+
+def search(query, k=10):          # query: one embedded question
+    return np.argsort(-(corpus @ query))[:k]
+```
+
+The device still needs memory for the full-size vectors while it searches.
+
+### Move embeddings between machines
+
+Send a `.tq` file when a batch job on one machine feeds a service on another. The receiver restores the vectors and loads them into any vector database.
+
+### Keep test data in git
+
+A test set of 10,000 vectors with 384 dimensions takes 1.5 MB at 3 bits instead of 15 MB. The same file always restores to the same vectors, up to floating-point rounding, so allow a small tolerance when you compare.
+
+### Compare embedding models
+
+Trying several models on the same content multiplies the storage. Compressed copies let you keep every variant, and any dimension works. Use the same number of bits for all of them, so that the comparison is fair.
+
+### Decide whether compression is safe for you
+
+Before you turn on quantization in a vector database, use [the check above](#check-it-on-your-own-data) to see how sensitive your data is. The result is only a guide, because each database has its own method.
+
+## Planned use cases
+
+These don't work yet. The [roadmap](SPEC.md#7-roadmap) says what each must do before it ships.
+
+- **One command that recommends a setting:** `turboquant evaluate embeddings.npy` would do the check above and suggest the smallest safe size.
+- **Search in less memory:** query a `.tq` file directly, without restoring it first. This is what small servers and edge devices need.
+- **Local search for AI agents:** MCP tools that take file paths, so an agent can search a collection without vectors filling up its conversation.
+
+## When to use something else
+
+| You need | Use |
+|---|---|
+| Fast search over compressed vectors now | [turbovec](https://github.com/RyanCodrai/turbovec), a TurboQuant search index |
+| A database with filters, updates and compression | [Qdrant](https://qdrant.tech/articles/turboquant-quantization/), which has TurboQuant built in |
+| Lower bills from a hosted vector database | That database's own quantization setting; it can't read `.tq` files |
+| Exact values back | float32, or float16 if 2× is enough |
+| Smaller LLM memory (KV cache) | A KV-cache library; this tool only handles embeddings |
+| Vectors with fewer than about 64 dimensions | float16 or int8; the saving is small and errors vary more |

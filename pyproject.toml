@@ -1,19 +1,18 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "turboquant-tools"
-version = "0.1.2"
-description = "CLI + MCP Server + Python Library for TurboQuant-based embedding compression"
+version = "0.1.3"
+description = "Compress embedding vectors about 8-16x: CLI, Python library and MCP server"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.10"
 authors = [{name = "FreezeVII"}]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -31,7 +30,7 @@ Source = "https://github.com/FreezeVII/turboquant-tools"
 turboquant = "turboquant_tools.cli:main"
 
 [project.optional-dependencies]
-mcp = ["fastmcp>=0.1"]
+mcp = ["fastmcp>=2"]
 dev = ["pytest>=7", "pytest-cov"]
 
 [tool.pytest.ini_options]

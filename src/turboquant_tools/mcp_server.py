@@ -2,7 +2,7 @@
 MCP server for turboquant-tools.
 
 Provides AI agents with tools to compress, decompress, and estimate
-embedding vectors using TurboQuant.
+embedding vectors.
 
 Usage:
     pip install turboquant-tools[mcp]
@@ -21,8 +21,8 @@ from turboquant_tools import compress, decompress, estimate_savings
 from turboquant_tools.core import CompressedVectors
 
 
-def _serve_stdio():
-    """Run MCP server over stdio using FastMCP."""
+def build_server():
+    """Create the FastMCP server with all tools registered."""
     try:
         from fastmcp import FastMCP
     except ImportError:
@@ -37,15 +37,13 @@ def _serve_stdio():
     def compress_embeddings(
         vectors: list[list[float]],
         bits: int = 3,
-        use_qjl: bool = False,
     ) -> dict:
         """
-        Compress a list of embedding vectors using TurboQuant.
+        Compress a list of embedding vectors.
 
         Args:
             vectors: List of vectors, each a list of floats (all same length).
-            bits: Target bit width (3 or 4). Default 3.
-            use_qjl: Whether to apply QJL correction. Default False.
+            bits: Bits per dimension: 2, 3 or 4. Default 3.
 
         Returns:
             Dict with compressed data, shape, ratio.
@@ -54,7 +52,7 @@ def _serve_stdio():
         arr = np.array(vectors, dtype=np.float32)
         if arr.ndim != 2:
             return {"error": f"Expected 2D array, got {arr.ndim}D"}
-        c = compress(arr, bits=bits, use_qjl=use_qjl)
+        c = compress(arr, bits=bits)
         return {
             "compressed": base64.b64encode(c.data).decode(),
             "shape": list(c.shape),
@@ -66,39 +64,33 @@ def _serve_stdio():
         }
 
     @mcp.tool()
-    def decompress_embeddings(compressed_b64: str, shape: list[int]) -> list[list[float]]:
+    def decompress_embeddings(compressed_b64: str) -> list[list[float]]:
         """
-        Restore compressed vectors.
+        Restore approximate vectors.
 
         Args:
             compressed_b64: Base64 .tq data from compress_embeddings().
-            shape: Original shape [n_vectors, dim].
 
         Returns:
             List of restored vectors.
         """
-        import base64, struct
+        import base64
         data = base64.b64decode(compressed_b64)
-        magic = struct.unpack_from("<4s", data, 0)[0]
-        if magic != b"TQT2":
-            return {"error": "Invalid .tq data"}
-        cv = CompressedVectors(data=data, shape=(shape[0], shape[1]), bits=0)
-        restored = decompress(cv)
-        return restored.tolist()
+        return decompress(CompressedVectors.from_bytes(data)).tolist()
 
-    @mcp.tool()
+    @mcp.tool(name="estimate_savings")
     def estimate_savings_mcp(
         n_vectors: int,
         dim: int,
         bits: int = 3,
     ) -> dict:
         """
-        Estimate compression savings.
+        Exact compressed size, without compressing.
 
         Args:
             n_vectors: Number of embedding vectors.
             dim: Dimension of each vector.
-            bits: Target bit width (3 or 4).
+            bits: Bits per dimension: 2, 3 or 4.
 
         Returns:
             Dict with sizes and ratio.
@@ -125,7 +117,7 @@ def _serve_stdio():
             texts: List of text strings.
             model: Embedding model name.
             api_key: API key (or use OPENAI_API_KEY env var).
-            bits: Target bit width.
+            bits: Bits per dimension: 2, 3 or 4.
 
         Returns:
             Dict with compressed data.
@@ -144,7 +136,7 @@ def _serve_stdio():
             result = json.loads(resp.read())
         embeddings = [d["embedding"] for d in result["data"]]
         arr = np.array(embeddings, dtype=np.float32)
-        c = compress(arr, bits=bits, use_qjl=False)
+        c = compress(arr, bits=bits)
         import base64
         return {
             "n_texts": len(texts),
@@ -154,12 +146,12 @@ def _serve_stdio():
             "saved_percent": round(c.memory.saved_percent, 1),
         }
 
-    mcp.run()
+    return mcp
 
 
 def run_server():
-    """Entry point for the MCP server."""
-    _serve_stdio()
+    """Entry point for the MCP server: serve over stdio."""
+    build_server().run()
 
 
 if __name__ == "__main__":
